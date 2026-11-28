@@ -19,10 +19,16 @@ export const postVerdict = async (
   if (first !== 1) throw new PlayError('Your verdict is already posted.', 409);
   const reveals = state.me.reveals.filter((r): r is Reveal => r !== null);
   const sticky = await redis.get(K.sticky(n));
-  const comment = await reddit.submitComment({
-    id: thingId(sticky ?? postId),
-    text: verdictMarkdown(summary, state.edition.questions, reveals),
-    runAs: 'USER',
-  });
-  return comment.permalink ?? null;
+  try {
+    const comment = await reddit.submitComment({
+      id: thingId(sticky ?? postId),
+      text: verdictMarkdown(summary, state.edition.questions, reveals),
+      runAs: 'USER',
+    });
+    return comment.permalink ?? null;
+  } catch (error) {
+    // Nothing was posted: the player can try again.
+    await redis.hDel(K.verdictComments(n), [player.userId]);
+    throw error;
+  }
 };

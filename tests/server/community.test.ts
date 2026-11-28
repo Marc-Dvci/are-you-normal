@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { reddit, redis } from '@devvit/web/server';
 import { afterEach, describe, expect, vi } from 'vitest';
 import { BANK } from '../../src/server/content/bank';
@@ -8,6 +11,14 @@ const ALICE = { userId: 't2_alice', username: 'alice' };
 const BOB = { userId: 't2_bob', username: 'bob' };
 const DAY1 = new Date('2026-11-20T09:00:00Z');
 const DAY2 = new Date('2026-11-21T09:00:00Z');
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+
+/** Reddit refuses the next comment, as it does when the app may not post as the user. */
+const refuseNextComment = () => {
+  vi.mocked(reddit.submitComment).mockImplementationOnce(async () => {
+    throw new Error('UserActions plugin is not enabled.');
+  });
+};
 
 afterEach(() => {
   vi.useRealTimers();
@@ -97,6 +108,31 @@ describe('community questions', () => {
     expect((await json<{ message: string }>(again)).message).toContain(
       'already proposed'
     );
+  });
+
+  test('a proposal Reddit refused can be posted again', async ({ headers }) => {
+    at(DAY1);
+    const posted = recordComments();
+    const postId = await install(headers);
+    refuseNextComment();
+    const failed = await propose(
+      headers,
+      ALICE,
+      postId,
+      'Do you sleep with socks on?',
+      ['Always', 'Never']
+    );
+    expect(failed.status).toBe(500);
+    expect(await redis.get('ed:1:proposal-count')).toBe('0');
+    const retry = await propose(
+      headers,
+      ALICE,
+      postId,
+      'Do you sleep with socks on?',
+      ['Always', 'Never']
+    );
+    expect(retry.status).toBe(200);
+    expect(posted.at(-1)?.text).toContain('Do you sleep with socks on?');
   });
 
   test('off-limits and logged-out proposals are refused before anything is posted', async ({
@@ -264,6 +300,53 @@ describe('verdicts', () => {
     );
     const twice = await call(headers, { ...ALICE, postId }, '/api/verdict', {});
     expect(twice.status).toBe(409);
+  });
+
+  test('a verdict Reddit refused can be posted again', async ({ headers }) => {
+    at(DAY1);
+    const posted = recordComments();
+    const postId = await install(headers);
+    for (let q = 0; q < 3; q++) {
+      await call(headers, { ...ALICE, postId }, '/api/guess', {
+        q,
+        option: 0,
+        guess: 40,
+      });
+    }
+    refuseNextComment();
+    const failed = await call(
+      headers,
+      { ...ALICE, postId },
+      '/api/verdict',
+      {}
+    );
+    expect(failed.status).toBe(500);
+    const before = posted.length;
+    const retry = await call(headers, { ...ALICE, postId }, '/api/verdict', {});
+    expect(retry.status).toBe(200);
+    expect(posted.length).toBe(before + 1);
+    expect(posted.at(-1)?.runAs).toBe('USER');
+  });
+});
+
+describe('posting as the player', () => {
+  test('devvit.json allows the comments the server posts as the player', () => {
+    // The other tests fake submitComment, so they cannot see Reddit refuse a comment the app may not post as the user.
+    const config = JSON.parse(
+      readFileSync(resolve(ROOT, 'devvit.json'), 'utf8')
+    ) as {
+      permissions: { reddit: { asUser?: string[] } };
+    };
+    const server = readdirSync(resolve(ROOT, 'src/server'), {
+      recursive: true,
+      encoding: 'utf8',
+    })
+      .filter((f) => f.endsWith('.ts'))
+      .map((f) => readFileSync(resolve(ROOT, 'src/server', f), 'utf8'))
+      .join('\n');
+    const asPlayer = server.match(/submitComment\(\{[^}]*runAs: 'USER'/g) ?? [];
+    expect(asPlayer.length).toBe(2);
+    expect(config.permissions.reddit.asUser ?? []).toContain('SUBMIT_COMMENT');
   });
 });
 

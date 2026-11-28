@@ -41,11 +41,19 @@ export const submitProposal = async (
     throw new ProposalError('Today’s proposal box is full. Try tomorrow.');
   }
   await redis.expire(K.proposers(n), USER_DAY_TTL);
-  const comment = await reddit.submitComment({
-    id: asPostId(postId),
-    text: proposalMarkdown(n, checked.question, checked.options),
-    runAs: 'USER',
-  });
+  let comment: Awaited<ReturnType<typeof reddit.submitComment>>;
+  try {
+    comment = await reddit.submitComment({
+      id: asPostId(postId),
+      text: proposalMarkdown(n, checked.question, checked.options),
+      runAs: 'USER',
+    });
+  } catch (error) {
+    // Nothing was posted: free the player's daily proposal and the slot.
+    await redis.hDel(K.proposers(n), [userId]);
+    await redis.incrBy(K.proposalCount(n), -1);
+    throw error;
+  }
   await redis.hSet(K.proposals(n), { [comment.id]: userId });
   return comment.permalink ?? null;
 };
